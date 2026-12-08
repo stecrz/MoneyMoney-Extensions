@@ -21,15 +21,27 @@
 --
 -- FUNKTIONSWEISE
 --   1. GET  /investor/login                    -> CSRF-Token (authenticity_token)
---   2. POST /investor/login                    -> Session-Cookie (Rails/Devise)
+--   2. POST /investor/login                    -> Session-Cookie (Rails/Devise),
+--        Weiterleitung auf die Startseite /investor/account/home
 --   3. GET  /investor/account/investments?status=active&page=N
 --        (alle Seiten; optional auch status=finished) -> Tabelle mit ID,
---        Projekt, Vertragsnummer, Investitionsbetrag, Datum, Status
+--        Projekt, Vertragsnummer, Investitionsbetrag, Datum, Status; dazu die
+--        Kachel "Bestandswert" als Plausibilitaetspruefung (nur Warnung)
 --   4. GET  /investor/account/investments/ID   -> Detaildaten (Bestandswert,
 --        ISIN, Emittent, Finanzinstrument); bei Fehler Rueckfall auf Zeile aus 3
---   5. GET  /investor/account/account_balance.turbo_stream -> Guthaben + IBAN
---   6. GET  /investor/account/overview -> Gesamt-Bestandswert des Portals als
---        Plausibilitaetspruefung gegen die Summe der Positionen (nur Warnung)
+--   5. Guthaben + IBAN des Verrechnungskontos, gesucht von den geladenen
+--        Seiten aus: erst auf ihnen selbst, dann auf der verlinkten Seite
+--        "Investieren" (/investor/account/listings), dann in Fragmenten, die
+--        diese Seiten fuer das Guthaben nachladen. Nicht gefunden: Depot ohne
+--        Guthaben, Hinweis im Protokoll.
+--
+-- WICHTIG: Antwortet der Server mit einem HTTP-Fehler (404, 500 ...), bricht
+-- MoneyMoney den ganzen Abruf ab -- pcall faengt das nicht ab. Die Extension
+-- ruft deshalb ausser Login und Investitionsliste nur Adressen ab, die das
+-- Portal auf einer bereits geladenen Seite selbst verlinkt, nie eine fest
+-- eingetragene Unterseite, die nach einem Umbau fehlen koennte. (Bis 1.05
+-- waren es account_balance.turbo_stream und overview; beide gibt es seit dem
+-- Umbau des Portals Ende 2026 nicht mehr.)
 --
 -- MoneyMoney speichert den Depotbestand bei jedem Rundruf lokal -> Wertverlauf
 -- ab sofort (kein rueckwirkender Verlauf moeglich).
@@ -53,7 +65,7 @@
 -- Keine Verbindung zur WIWIN GmbH, Portagon, Baader Bank oder MRH applications.
 
 WebBanking{
-  version     = 1.05,
+  version     = 1.06,
   url         = "https://invest.wiwin.de/investor/login",
   services    = {"WIWIN Crowdinvesting"},
   -- Die Beschreibung erscheint im Kontoeinrichtungs-Dialog direkt bei der
@@ -97,8 +109,18 @@ local DEBUG = false
 local BASE         = "https://invest.wiwin.de"
 local LOGIN_URL    = BASE .. "/investor/login"
 local INVEST_LIST  = BASE .. "/investor/account/investments"
-local BALANCE_URL  = BASE .. "/investor/account/account_balance.turbo_stream"
-local OVERVIEW_URL = BASE .. "/investor/account/overview"
+local LISTINGS     = "/investor/account/listings"   -- Seite "Investieren"
+
+-- Beschriftungen, an denen das Guthaben des Verrechnungskontos steht
+-- (Reihenfolge = Prioritaet)
+local CASH_LABELS = {
+  "Verfügbares Guthaben", "Verfuegbares Guthaben", "Verfügbarer Betrag",
+  "Guthaben", "Kontostand", "Kontosaldo", "Saldo", "Verrechnungskonto"
+}
+-- Teile einer verlinkten Adresse, die auf ein Guthaben-Fragment deuten
+local CASH_HINTS = {"balance", "guthaben", "verrechnung", "cash", "wallet", "clearing"}
+-- Hoechstens so viele solcher Fragmente abrufen
+local MAX_CASH_FETCHES = 3
 
 local CURRENCY      = "EUR"
 local DEPOT_NUMBER  = "WIWIN-PORTFOLIO"
@@ -124,6 +146,9 @@ local VALUE_LABELS = {
 
 local connection = nil
 local portfolio  = nil
+local homeHtml   = nil   -- Startseite nach dem Login
+local listHtml   = nil   -- erste Seite der Investitionsliste
+local fetched    = {}    -- Pfad -> HTML (oder false) der nachgeladenen Seiten
 
 -- ---------------------------------------------------------------------------
 -- HTTP
@@ -176,7 +201,9 @@ local function request (method, url, body, contentType, headers)
   return content, respHeaders
 end
 
--- GET, der bei Netz-/Serverfehler nil statt eines Lua-Fehlers liefert
+-- GET, der bei Lua-Fehlern nil liefert. Gegen HTTP-Fehler hilft das nicht:
+-- die beenden in MoneyMoney den Abruf (siehe Kopf) -- daher nur Adressen
+-- abrufen, die das Portal selbst verlinkt.
 local function safeGet (url, headers)
   local ok, content = pcall(function () return (request("GET", url, nil, nil, headers)) end)
   if ok and type(content) == "string" and content ~= "" then return content end
@@ -339,6 +366,7 @@ local function collectList (status, out, seen)
     local html = safeGet(url)
     if html == nil then break end
 
+    if status == "active" and page == 1 then listHtml = html end
     local rows = parseListRows(html)
     if #rows == 0 then rows = parseListLinks(html) end
     local added = 0
@@ -404,32 +432,237 @@ local function parseInvestment (html, row)
   return inv
 end
 
--- Guthaben + Bankdaten aus dem account_balance-Turbo-Stream.
--- Betrag steht als "-0,29 <span class='currency_symbol'>EUR</span>".
-local function fetchBalance ()
-  local html = safeGet(BALANCE_URL, {
-    ["Accept"] = "text/vnd.turbo-stream.html, text/html",
-    ["X-Requested-With"] = "XMLHttpRequest"
-  })
-  if html == nil then return {} end
-  html = html:gsub("\226\136\146", "-")
+-- ---------------------------------------------------------------------------
+-- Verlinkte Adressen und Betraege an Beschriftungen
+-- ---------------------------------------------------------------------------
 
-  local raw = html:match('([%-]?%s*[%d%.]+,%d%d)%s*<span[^>]*currency_symbol')
-              or html:match('([%-]?%s*[%d%.]+,%d%d)%s*<span[^>]*currency')
-              or html:match('Verf.-Guthaben.-([%-]?%s*[%d%.]+,%d%d)')
-              or html:match('([%-]?%s*[%d%.]+,%d%d)')
-
-  local iban, blz, konto = ibanParts(html)
-  return {cash = parseEuro(raw or ""), iban = iban, blz = blz, konto = konto, raw = html}
+-- Adressen unter /investor/account/, die eine Seite selbst verlinkt oder
+-- nachlaedt (href, src, data-...-url/-src). Formular-Ziele (action) und per
+-- POST/DELETE ausgeloeste Links zaehlen nicht: ein GET darauf ergaebe einen
+-- HTTP-Fehler, und der bricht in MoneyMoney den Abruf ab.
+-- Liefert {pfad, ...} und {pfad = turbo-frame-id} fuer nachgeladene Rahmen.
+local function linkedPaths (html)
+  local out, seen, frames = {}, {}, {}
+  if type(html) ~= "string" then return out, frames end
+  for pos, name, value in html:gmatch("()([%w%-:]+)=[\"'](/investor/account/[^\"']*)[\"']") do
+    local n = name:lower()
+    if n == "href" or n == "src"
+       or (n:sub(1, 5) == "data-" and (n:find("url", 1, true) or n:find("src", 1, true))) then
+      local before = html:sub(math.max(1, pos - 2000), pos)
+      local tag = (before:match(".*(<[^<]*)$") or "") .. (html:match("^[^<]*", pos) or "")
+      local t = tag:lower()
+      if not (t:find("data-turbo-method", 1, true) or t:find("data-method", 1, true)) then
+        local path = decodeEntities(value):gsub("#.*$", "")
+        if path ~= "" and not seen[path] then
+          seen[path] = true
+          table.insert(out, path)
+          if t:sub(1, 12) == "<turbo-frame" then frames[path] = t:match('%sid="([^"]+)"') end
+        end
+      end
+    end
+  end
+  return out, frames
 end
 
--- Gesamt-Bestandswert der Uebersichtsseite (Kachel "Bestandswert")
-local function fetchOverviewTotal ()
-  local html = safeGet(OVERVIEW_URL)
-  if html == nil then return nil end
-  html = html:gsub("\226\136\146", "-")
-  local raw = html:match("Bestandswert%s*</h6>%s*<h5[^>]*>%s*([%-]?%s*[%d%.]+,%d%d)")
-  return parseEuro(raw or "")
+-- Aktionen (Abmelden, Widerruf, Loeschen, Formulare ...) nie abrufen
+local function isAction (path)
+  local p = path:lower()
+  for _, w in ipairs({"logout", "revocation", "delete", "destroy", "cancel",
+                      "withdraw", "password", "settings"}) do
+    if p:find(w, 1, true) then return true end
+  end
+  for seg in p:gmatch("[^/%?&=%.]+") do
+    if seg == "new" or seg == "edit" or seg == "create" or seg == "update" then return true end
+  end
+  return false
+end
+
+local function looksLikeCash (path)
+  local p = path:lower()
+  for _, w in ipairs(CASH_HINTS) do
+    if p:find(w, 1, true) then return true end
+  end
+  return false
+end
+
+local function isPath (path, wanted)
+  return path == wanted or path:sub(1, #wanted + 1) == wanted .. "?"
+end
+
+-- Sichtbare Textknoten eines HTML-Stuecks (leere und &nbsp; uebersprungen)
+local function textNodes (chunk, startsInText)
+  local out = {}
+  local function add (s)
+    s = trim(decodeEntities(s)):gsub("\226\136\146", "-")
+    if s ~= "" then table.insert(out, s) end
+  end
+  if startsInText then add(chunk:match("^[^<]*")) end
+  for s in chunk:gmatch(">([^<]*)") do add(s) end
+  return out
+end
+
+-- Liegt Position s innerhalb eines Tags (Attributwert statt sichtbarem Text)?
+local function insideTag (html, s)
+  local chunk = html:sub(math.max(1, s - 3000), s)
+  local lt = chunk:match(".*()<")
+  local gt = chunk:match(".*()>")
+  return lt ~= nil and (gt == nil or lt > gt)
+end
+
+local AMOUNT = "([%-%+]?%s*%d[%d%.]*,%d%d)"
+
+-- Betrag, der unmittelbar an einer Beschriftung steht:
+--   danach: naechster sichtbarer Text ("Bestandswert 1.234,56 €", auch ueber
+--           leere Platzhalter hinweg),
+--   davor:  Kachel mit der Zahl ueber der Beschriftung -- nur wenn die
+--           Beschriftung allein steht und hoechstens drei Tags beide trennen
+--           (sonst koennte es die letzte Zahl einer anderen Kachel sein).
+-- Liefert Betrag und Fundstelle oder nil.
+local function amountAtLabel (html, label)
+  if type(html) ~= "string" then return nil end
+  local pat = label:gsub("(%W)", "%%%1")
+  local pos = 1
+  while true do
+    local s, e = html:find(pat, pos)
+    if s == nil then return nil end
+    pos = e + 1
+    if not insideTag(html, s) then
+      local after = textNodes(html:sub(e + 1, e + 1500), true)
+      local first = after[1] and after[1]:gsub("^:%s*", "")
+      local v = first and first:match("^" .. AMOUNT)
+      if v then return parseEuro(v), s end
+
+      local pre  = html:sub(math.max(1, s - 500), s - 1):match("[^>]*$") or ""
+      local post = html:match("^[^<]*", e + 1) or ""
+      if trim(decodeEntities(pre .. html:sub(s, e) .. post)) == label then
+        local nodeStart = s - #pre
+        local window = html:sub(math.max(1, nodeStart - 1500), nodeStart - 1)
+        local prevText, prevEnd = nil, nil
+        for p, raw in window:gmatch("()>([^<]*)") do
+          local t = trim(decodeEntities(raw)):gsub("\226\136\146", "-")
+          if t ~= "" then prevText, prevEnd = t, p + 1 + #raw end
+        end
+        if prevText then
+          local bare = prevText:gsub("%s*€$", ""):gsub("%s*EUR$", "")
+          local v = bare:match("^" .. AMOUNT .. "$")
+          if v then
+            local _, tags = window:sub(prevEnd):gsub("<", "")
+            if tags <= 3 then return parseEuro(v), s end
+          end
+        end
+      end
+    end
+  end
+end
+
+-- Deutsche IBAN (auch mit Leerzeichen) in der Naehe einer Fundstelle
+local function ibanNear (html, at, radius)
+  if type(html) ~= "string" then return nil end
+  radius = radius or 2000
+  local chunk = html:sub(math.max(1, (at or 1) - radius), (at or 1) + radius)
+  for cand in chunk:gmatch("DE%d%d[%d ]+") do
+    local iban = cand:gsub(" ", ""):sub(1, 22)
+    if #iban == 22 and iban:match("^DE%d+$") then return ibanParts(iban) end
+  end
+  return nil
+end
+
+-- Guthaben (und IBAN daneben) auf einer Seite. "dedicated": ein Fragment,
+-- das nur fuer das Guthaben nachgeladen wird -- dort zaehlen auch Betraege
+-- ohne Beschriftung.
+local function findCash (html, dedicated)
+  if type(html) ~= "string" then return nil end
+  for _, label in ipairs(CASH_LABELS) do
+    local cash, at = amountAtLabel(html, label)
+    if cash ~= nil then return cash, at end
+  end
+  if dedicated then
+    local h = html:gsub("\226\136\146", "-"):gsub("&minus;", "-")
+    local raw = h:match(AMOUNT .. "%s*<span[^>]*currency")
+    if raw then return parseEuro(raw), h:find(raw, 1, true) end
+    -- kleines Fragment mit genau einem Betrag
+    local nodes, amounts = textNodes(h, true), {}
+    local text = table.concat(nodes, " ")
+    if #text < 2000 then
+      for v in text:gmatch(AMOUNT) do table.insert(amounts, v) end
+      if #amounts == 1 then return parseEuro(amounts[1]), 1 end
+    end
+  end
+  return nil
+end
+
+-- Pfad abrufen, den eine geladene Seite verlinkt (jeder hoechstens einmal)
+local function getLinked (path, frameId)
+  if fetched[path] ~= nil then return fetched[path] or nil end
+  local headers = {["Accept"] = "text/html, application/xhtml+xml"}
+  if path:match("%.turbo_stream") then
+    headers["Accept"] = "text/vnd.turbo-stream.html, text/html, application/xhtml+xml"
+  end
+  if frameId then headers["Turbo-Frame"] = frameId end
+  dbg("Lade verlinkte Seite " .. path .. (frameId and (" (Rahmen " .. frameId .. ")") or ""))
+  local html = safeGet(BASE .. path, headers)
+  fetched[path] = html or false
+  return html
+end
+
+-- Guthaben + Bankdaten des Verrechnungskontos. Nur Seiten, die das Portal
+-- selbst verlinkt: Startseite und Investitionsliste (schon geladen), die
+-- Seite "Investieren" und Fragmente mit Guthaben-Hinweis im Pfad.
+local function fetchBalance ()
+  local function result (html, cash, at, where)
+    dbg("Guthaben gefunden auf " .. where)
+    local iban, blz, konto = ibanNear(html, at)
+    return {cash = cash, iban = iban, blz = blz, konto = konto}
+  end
+
+  local pages = {}
+  if homeHtml then table.insert(pages, {homeHtml, "Startseite"}) end
+  if listHtml then table.insert(pages, {listHtml, "Investitionsliste"}) end
+  for _, p in ipairs(pages) do
+    local cash, at = findCash(p[1], false)
+    if cash ~= nil then return result(p[1], cash, at, p[2]) end
+  end
+
+  local queue, queued, frameOf, listingsLinked = {}, {}, {}, false
+  local function collect (html)
+    local paths, frames = linkedPaths(html)
+    for _, path in ipairs(paths) do
+      if isPath(path, LISTINGS) then listingsLinked = true end
+      if not queued[path] and looksLikeCash(path) and not isAction(path) then
+        queued[path] = true
+        frameOf[path] = frames[path]
+        table.insert(queue, path)
+      end
+    end
+  end
+  for _, p in ipairs(pages) do collect(p[1]) end
+
+  -- Seite "Investieren": laut Startseite der Ort des Verrechnungskontos
+  if listingsLinked then
+    local html = getLinked(LISTINGS)
+    local cash, at = findCash(html, false)
+    if cash ~= nil then return result(html, cash, at, "Seite Investieren") end
+    collect(html)
+  end
+
+  for i, path in ipairs(queue) do
+    if i > MAX_CASH_FETCHES then break end
+    local html = getLinked(path, frameOf[path])
+    local cash, at = findCash(html, true)
+    if cash ~= nil then return result(html, cash, at, path) end
+  end
+
+  if DEBUG then
+    print("[Guthaben] gepruefte Seiten: " .. #pages .. (listingsLinked and " + Investieren" or "") ..
+          ", Fragmente: " .. (#queue > 0 and table.concat(queue, ", ") or "keine"))
+  end
+  return {}
+end
+
+-- Gesamt-Bestandswert des Portals (Kachel "Bestandswert" der
+-- Investitionsliste, sonst der Startseite) -- ohne weiteren Abruf
+local function portalTotal ()
+  return (amountAtLabel(listHtml, "Bestandswert")) or (amountAtLabel(homeHtml, "Bestandswert"))
 end
 
 local function ensurePortfolio ()
@@ -462,16 +695,19 @@ local function ensurePortfolio ()
     end
   end
 
-  local bal = fetchBalance()
-  dbg("Guthaben: " .. tostring(bal.cash) .. "  IBAN: " .. tostring(bal.iban))
-  if bal.cash == nil and INCLUDE_CASH then
-    print("WIWIN: Guthaben des Verrechnungskontos nicht erkannt.")
-    if DEBUG then print("[account_balance] " .. tostring(bal.raw):sub(1, 1000):gsub("%s+", " ")) end
+  local bal = {}
+  if INCLUDE_CASH then
+    bal = fetchBalance()
+    dbg("Guthaben: " .. tostring(bal.cash) .. "  IBAN: " .. tostring(bal.iban))
+    if bal.cash == nil then
+      print("WIWIN: Guthaben des Verrechnungskontos auf den Portalseiten nicht gefunden -- " ..
+            "Depot ohne Guthaben. DEBUG=true zeigt, welche Seiten geprueft wurden.")
+    end
   end
 
   -- Plausibilitaet: Summe der Positionen gegen den Portal-Bestandswert.
   -- Nur eine Warnung -- die Positionen bleiben, wie sie gelesen wurden.
-  local total = fetchOverviewTotal()
+  local total = portalTotal()
   if total ~= nil then
     local sum = 0
     for _, inv in ipairs(positions) do
@@ -522,6 +758,7 @@ end
 function InitializeSession (protocol, bankCode, username, reserved, password)
   MM.printStatus("WIWIN: Anmeldung")
   dbg("Login-Weg: invest.wiwin.de (Portagon-Kundenportal)")
+  homeHtml, listHtml, fetched, portfolio = nil, nil, {}, nil
 
   if type(username) ~= "string" or username == ""
      or type(password) ~= "string" or password == "" then
@@ -563,6 +800,9 @@ function InitializeSession (protocol, bankCode, username, reserved, password)
             ". Hinweis: Zugangsdaten von invest.wiwin.de verwenden, nicht von wiwin-invest.de.")
       return LoginFailed
     end
+    -- Nach dem Login landet der Browser auf der Startseite; sie dient als
+    -- Ausgangspunkt fuer verlinkte Seiten (Guthaben) und den Bestandswert.
+    homeHtml = result
   end
 
   return nil
@@ -651,8 +891,8 @@ function EndSession ()
     pcall(function () connection:close() end)
     connection = nil
   end
-  portfolio = nil
+  portfolio, homeHtml, listHtml, fetched = nil, nil, nil, {}
   return nil
 end
 
-dbg("WIWIN Extension geladen (v1.05)")
+dbg("WIWIN Extension geladen (v1.06)")

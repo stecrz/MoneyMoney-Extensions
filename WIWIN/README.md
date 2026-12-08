@@ -27,7 +27,9 @@ Schalter am Dateianfang:
 
 ## Funktionsweise
 
-Login (CSRF + Session) → Investitionsliste über alle Seiten → Detailseite je Investition (bei Fehler Rückfall auf die Listenzeile) → Guthaben-Fragment → Abgleich der Positionssumme mit dem Portal-Bestandswert (Warnung bei Abweichung) → Logout. Einziger Host: `invest.wiwin.de`.
+Login (CSRF + Session) → Investitionsliste über alle Seiten → Detailseite je Investition (bei Fehler Rückfall auf die Listenzeile) → Guthaben des Verrechnungskontos, gesucht auf Startseite und Liste, dann auf der verlinkten Seite „Investieren“ und in Fragmenten, die sie dafür nachlädt → Abgleich der Positionssumme mit der Kachel „Bestandswert“ (Warnung bei Abweichung) → Logout. Einziger Host: `invest.wiwin.de`.
+
+MoneyMoney bricht den ganzen Abruf ab, sobald der Server mit einem HTTP-Fehler antwortet. Außer Login und Investitionsliste ruft die Extension deshalb nur Adressen ab, die das Portal selbst auf einer schon geladenen Seite verlinkt – ein Umbau des Portals kostet dann höchstens das Guthaben, nicht den ganzen Abruf.
 
 ## Einschränkungen
 
@@ -36,7 +38,7 @@ Login (CSRF + Session) → Investitionsliste über alle Seiten → Detailseite j
 
 ## Fehlersuche
 
-`DEBUG = true`, *Fenster → Protokollfenster*, Konto aktualisieren, Protokoll als Issue einstellen (Passwörter werden nie protokolliert; Vertragsnummern und IBAN schon). `signature verification failed` = Signaturprüfung noch aktiv.
+`DEBUG = true`, *Fenster → Protokollfenster*, Konto aktualisieren, Protokoll als Issue einstellen (Passwörter werden nie protokolliert; Vertragsnummern und IBAN schon). `signature verification failed` = Signaturprüfung noch aktiv. „Guthaben … nicht gefunden“ = das Portal zeigt das Verrechnungskonto an einer Stelle, die die Extension nicht kennt; das Depot kommt trotzdem, nur ohne Guthaben.
 
 ## Lizenz
 
