@@ -11,6 +11,8 @@
 -- Anmeldung in einem MoneyMoney-Dialog abgefragt.
 --
 -- FUNKTIONSWEISE
+--   0. GET kunde-s.ergo.de mit "Accept: application/json": Wartungsseite?
+--      (dann Abbruch mit Hinweis, bevor ein SMS-Code angefordert wird)
 --   1. GET kunde-s.ergo.de -> Redirect-Kette zum ForgeRock-Login (ciam.ergo.com)
 --   2. POST /am/json/.../authenticate (leer)      -> authId + Callbacks
 --   3. Callback-Baum generisch abarbeiten:
@@ -49,7 +51,7 @@
 -- Keine Verbindung zur ERGO Group AG oder zu MRH applications (MoneyMoney).
 
 WebBanking{
-  version     = 1.08,
+  version     = 1.09,
   url         = "https://kunde-s.ergo.de/",
   services    = {"ERGO Kundenportal"},
   description = "Vertragsguthaben und Fondsdepots aus dem ERGO Kundenportal (ERGO/DKV). " ..
@@ -205,6 +207,23 @@ local function request (method, url, body, contentType, headers)
   end
 
   return content, charset, mimeType, respHeaders
+end
+
+-- Wartung: ERGO antwortet dann mit 503 und einer Seite "Wartungsarbeiten".
+-- Ohne Weiteres bricht MoneyMoney bei einem HTTP-Fehler den Abruf mit einer
+-- allgemeinen Meldung ab; mit "Accept: application/json" gibt es die Antwort
+-- auch bei einem Fehler zurueck (MoneyMoney-API, connection:request). Erkannt
+-- wird nur am Seitentitel -- ein Wartungshinweis auf einer normalen Seite
+-- haelt die Anmeldung nicht auf.
+local MAINTENANCE_TEXT = "Das ERGO-Kundenportal ist wegen Wartungsarbeiten vorübergehend " ..
+                         "nicht erreichbar. Bitte später erneut aktualisieren."
+
+local function inMaintenance ()
+  local ok, content = pcall(function ()
+    return (conn():request("GET", BASE .. "/", nil, nil, {["Accept"] = "application/json"}))
+  end)
+  if not ok or type(content) ~= "string" then return false end
+  return content:match("<[Tt][Ii][Tt][Ll][Ee][^>]*>%s*Wartungsarbeiten") ~= nil
 end
 
 local JSON_HEADERS = {
@@ -1046,6 +1065,11 @@ function InitializeSession2 (protocol, bankCode, step, credentials, interactive)
       return LoginFailed
     end
 
+    if inMaintenance() then
+      print("ERGO: Wartungsseite statt Kundenportal.")
+      return MAINTENANCE_TEXT
+    end
+
     -- Redirect-Kette zum Login-Endpunkt aufbauen (setzt die noetigen Cookies)
     request("GET", BASE .. "/")
 
@@ -1217,4 +1241,4 @@ function EndSession ()
   return nil
 end
 
-dbg("ERGO Kundenportal Extension geladen (v1.08)")
+dbg("ERGO Kundenportal Extension geladen (v1.09)")

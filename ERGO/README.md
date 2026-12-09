@@ -38,7 +38,7 @@ Getestet mit einer fondsgebundenen Rentenversicherung. Klassische Verträge, DKV
 
 `DEBUG = true`, *Fenster → Protokollfenster*, Konto aktualisieren, Protokoll als Issue einstellen (Passwörter und SMS-Codes werden nie protokolliert; Vertragsnummern schon). `signature verification failed` = Signaturprüfung noch aktiv; 401 im Protokoll = Zugangsdaten falsch.
 
-`Service Unavailable` gleich nach „Anmeldung bei ERGO“, danach „Der Server Ihrer Bank meldet einen internen Fehler“ = Kundenportal in Wartung (ERGO antwortet mit 503 und einer Wartungsseite). Später erneut aktualisieren. Einen eigenen Hinweis kann die Extension dazu nicht zeigen: Bei jeder HTTP-Fehlerantwort bricht MoneyMoney den Abruf ab, bevor sie die Seite lesen kann. Sie fragt das Portal aber vor der Anmeldung ab, damit bei Wartung kein SMS-Code umsonst angefordert wird.
+Wartung: Ist das Kundenportal wegen Wartungsarbeiten abgeschaltet, meldet die Extension das gleich nach „Anmeldung bei ERGO“ – noch bevor ein SMS-Code angefordert wird. Später erneut aktualisieren.
 
 ## Lizenz
 
